@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/golang/protobuf/proto" /* copybara-comment */
 	cpb "github.com/GoogleCloudPlatform/healthcare-federated-access-services/proto/common/v1" /* copybara-comment: go_proto */
 )
 
@@ -82,5 +83,78 @@ func TestMemoryStorageWipe(t *testing.T) {
 	}
 	if err := store.Read(AccountDatatype, realm, DefaultUser, user, LatestRev, account); err == nil || !ErrNotFound(err) {
 		t.Fatalf("Read(%q, default, %q, %q, ...) after Wipe(): expected not found, got %v", AccountDatatype, realm, user, err)
+	}
+}
+
+func TestMemoryStorage_PathTraversal(t *testing.T) {
+	store := NewMemoryStorage("storage", "testdata")
+
+	traversalInputs := []struct {
+		name  string
+		value string
+	}{
+		{name: "cross_dir_unix", value: "../../dam/secrets_primary_main"},
+		{name: "cross_dir_windows", value: "..\\..\\dam\\secrets_primary_main"},
+		{name: "same_dir_prefix_truncation", value: "../secrets_primary_main"},
+		{name: "relative_dot_slash", value: "./secrets_primary_main"},
+		{name: "forward_slash", value: "foo/bar"},
+		{name: "backslash", value: "foo\\bar"},
+		{name: "double_dot_only", value: ".."},
+		{name: "embedded_double_dot", value: "foo..bar"},
+		{name: "null_byte", value: "main\x00"},
+	}
+
+	for _, tc := range traversalInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			paramSets := []struct {
+				paramName                 string
+				datatype, realm, user, id string
+			}{
+				{"datatype", tc.value, DefaultRealm, DefaultUser, testFileID},
+				{"realm", testStoreFileType, tc.value, DefaultUser, testFileID},
+				{"user", testStoreFileType, DefaultRealm, tc.value, testFileID},
+				{"id", testStoreFileType, DefaultRealm, DefaultUser, tc.value},
+			}
+
+			for _, ps := range paramSets {
+				if exists, err := store.Exists(ps.datatype, ps.realm, ps.user, ps.id, LatestRev); err == nil || exists {
+					t.Errorf("Exists(%s=%q) succeeded: exists=%v, err=%v; want error", ps.paramName, tc.value, exists, err)
+				}
+				content := &cpb.TestPersona{}
+				if err := store.Read(ps.datatype, ps.realm, ps.user, ps.id, LatestRev, content); err == nil {
+					t.Errorf("Read(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if err := store.ReadTx(ps.datatype, ps.realm, ps.user, ps.id, LatestRev, content, nil); err == nil {
+					t.Errorf("ReadTx(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if _, err := store.MultiReadTx(ps.datatype, ps.realm, ps.user, ps.id, nil, 0, 10, content, nil); err == nil {
+					t.Errorf("MultiReadTx(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				var history []proto.Message
+				if err := store.ReadHistory(ps.datatype, ps.realm, ps.user, ps.id, &history); err == nil {
+					t.Errorf("ReadHistory(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if err := store.ReadHistoryTx(ps.datatype, ps.realm, ps.user, ps.id, &history, nil); err == nil {
+					t.Errorf("ReadHistoryTx(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if err := store.Write(ps.datatype, ps.realm, ps.user, ps.id, LatestRev, content, &cpb.HistoryEntry{}); err == nil {
+					t.Errorf("Write(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if err := store.WriteTx(ps.datatype, ps.realm, ps.user, ps.id, LatestRev, content, &cpb.HistoryEntry{}, nil); err == nil {
+					t.Errorf("WriteTx(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if err := store.Delete(ps.datatype, ps.realm, ps.user, ps.id, LatestRev); err == nil {
+					t.Errorf("Delete(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if err := store.DeleteTx(ps.datatype, ps.realm, ps.user, ps.id, LatestRev, nil); err == nil {
+					t.Errorf("DeleteTx(%s=%q) succeeded; want error", ps.paramName, tc.value)
+				}
+				if ps.paramName != "id" {
+					if err := store.MultiDeleteTx(ps.datatype, ps.realm, ps.user, nil); err == nil {
+						t.Errorf("MultiDeleteTx(%s=%q) succeeded; want error", ps.paramName, tc.value)
+					}
+				}
+			}
+		})
 	}
 }

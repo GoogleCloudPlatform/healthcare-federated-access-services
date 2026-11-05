@@ -70,6 +70,9 @@ func (m *MemoryStorage) Info() map[string]string {
 }
 
 func (m *MemoryStorage) Exists(datatype, realm, user, id string, rev int64) (bool, error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return false, err
+	}
 	fname := m.fname(datatype, realm, user, id, rev)
 	if _, ok := m.cache.GetEntity(fname); ok {
 		return true, nil
@@ -86,6 +89,9 @@ func (m *MemoryStorage) Read(datatype, realm, user, id string, rev int64, conten
 
 // ReadTx reads inside a transaction.
 func (m *MemoryStorage) ReadTx(datatype, realm, user, id string, rev int64, content proto.Message, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return err
+	}
 	if tx == nil {
 		var err error
 		tx, err = m.Tx(false)
@@ -121,6 +127,9 @@ func (m *MemoryStorage) ReadTx(datatype, realm, user, id string, rev int64, cont
 
 // MultiReadTx reads a set of objects matching the input parameters and filters
 func (m *MemoryStorage) MultiReadTx(datatype, realm, user, id string, filters [][]Filter, offset, pageSize int, typ proto.Message, tx Tx) (_ *Results, ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return nil, err
+	}
 	if tx == nil {
 		var err error
 		tx, err = m.fs.Tx(false)
@@ -269,6 +278,9 @@ func (m *MemoryStorage) ReadHistory(datatype, realm, user, id string, content *[
 
 // ReadHistoryTx reads history inside a transaction.
 func (m *MemoryStorage) ReadHistoryTx(datatype, realm, user, id string, content *[]proto.Message, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return err
+	}
 	if tx == nil {
 		var err error
 		tx, err = m.Tx(false)
@@ -305,6 +317,9 @@ func (m *MemoryStorage) Write(datatype, realm, user, id string, rev int64, conte
 
 // WriteTx writes inside a transaction.
 func (m *MemoryStorage) WriteTx(datatype, realm, user, id string, rev int64, content proto.Message, history proto.Message, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return err
+	}
 	if tx == nil {
 		var err error
 		tx, err = m.Tx(true)
@@ -349,6 +364,9 @@ func (m *MemoryStorage) Delete(datatype, realm, user, id string, rev int64) erro
 
 // DeleteTx delete a record with transaction.
 func (m *MemoryStorage) DeleteTx(datatype, realm, user, id string, rev int64, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return err
+	}
 	if tx == nil {
 		var err error
 		tx, err = m.Tx(true)
@@ -380,6 +398,9 @@ func (m *MemoryStorage) DeleteTx(datatype, realm, user, id string, rev int64, tx
 
 // MultiDeleteTx deletes all records of a certain data type within a realm.
 func (m *MemoryStorage) MultiDeleteTx(datatype, realm, user string, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user); err != nil {
+		return err
+	}
 	if tx == nil {
 		var err error
 		tx, err = m.fs.Tx(false)

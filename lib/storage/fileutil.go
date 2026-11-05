@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func checkFile(path string) error {
@@ -26,16 +27,33 @@ func checkFile(path string) error {
 	return err
 }
 
+func validatePathComponents(components ...string) error {
+	for _, c := range components {
+		if strings.Contains(c, "/") || strings.Contains(c, "\\") || strings.Contains(c, "..") || strings.Contains(c, "\x00") {
+			return fmt.Errorf("invalid storage path component %q", c)
+		}
+	}
+	return nil
+}
+
+func sanitizeComponent(s string) string {
+	s = strings.ReplaceAll(s, "/", "_")
+	s = strings.ReplaceAll(s, "\\", "_")
+	s = strings.ReplaceAll(s, "..", "_")
+	s = strings.ReplaceAll(s, "\x00", "_")
+	return s
+}
+
 func (f *FileStorage) fname(datatype, realm, user, id string, rev int64) string {
 	r := LatestRevName
 	if rev > 0 {
 		r = fmt.Sprintf("%06d", rev)
 	}
-	name := fmt.Sprintf("%s_%s%s_%s_%s.json", datatype, realm, UserFragment(user), id, r)
-	return filepath.Join(f.path, name)
+	name := fmt.Sprintf("%s_%s%s_%s_%s.json", sanitizeComponent(datatype), sanitizeComponent(realm), UserFragment(sanitizeComponent(user)), sanitizeComponent(id), r)
+	return filepath.Join(f.path, filepath.Base(name))
 }
 
 func (f *FileStorage) historyName(datatype, realm, user, id string) string {
-	name := fmt.Sprintf("%s_%s%s_%s_%s.json", datatype, realm, UserFragment(user), id, HistoryRevName)
-	return filepath.Join(f.path, name)
+	name := fmt.Sprintf("%s_%s%s_%s_%s.json", sanitizeComponent(datatype), sanitizeComponent(realm), UserFragment(sanitizeComponent(user)), sanitizeComponent(id), HistoryRevName)
+	return filepath.Join(f.path, filepath.Base(name))
 }

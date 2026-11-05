@@ -75,6 +75,9 @@ func (f *FileStorage) Info() map[string]string {
 }
 
 func (f *FileStorage) Exists(datatype, realm, user, id string, rev int64) (bool, error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return false, err
+	}
 	fn := f.fname(datatype, realm, user, id, rev)
 	if _, ok := f.cache.GetEntity(fn); ok {
 		return true, nil
@@ -95,6 +98,9 @@ func (f *FileStorage) Read(datatype, realm, user, id string, rev int64, content 
 
 // ReadTx reads inside a transaction.
 func (f *FileStorage) ReadTx(datatype, realm, user, id string, rev int64, content proto.Message, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -130,8 +136,7 @@ func (f *FileStorage) ReadTx(datatype, realm, user, id string, rev int64, conten
 	}
 	defer file.Close()
 	if err := jsonpb.Unmarshal(file, content); err != nil && err != io.EOF {
-		dat, _ := ioutil.ReadFile(fname)
-		return fmt.Errorf("file %q invalid JSON: %v\n%s", fname, err, string(dat))
+		return fmt.Errorf("file %q invalid JSON: %v", fname, err)
 	}
 	if rev == LatestRev {
 		f.cache.PutEntity(fname, content)
@@ -150,6 +155,9 @@ func (f *FileStorage) ReadHistory(datatype, realm, user, id string, content *[]p
 
 // ReadHistoryTx reads hisotry inside a transaction.
 func (f *FileStorage) ReadHistoryTx(datatype, realm, user, id string, content *[]proto.Message, tx Tx) (ferr error) {
+	if err := validatePathComponents(datatype, realm, user, id); err != nil {
+		return err
+	}
 	if tx == nil {
 		var err error
 		tx, err = f.Tx(false)
