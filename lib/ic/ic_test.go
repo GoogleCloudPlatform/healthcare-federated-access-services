@@ -1803,6 +1803,12 @@ func TestConsent_Hydra_RememberedConsentOrInformationRelease(t *testing.T) {
 		ClientName:       client,
 		ExpireTime:       timeutil.TimestampProto(time.Now().Add(time.Hour)),
 		RequestMatchType: cspb.RememberedConsentPreference_SUBSET,
+		RequestedScopes:  []string{"openid", "profile", "email"},
+	}
+	scopeSupersetRequest := &cspb.RememberedConsentPreference{
+		ClientName:       client,
+		ExpireTime:       timeutil.TimestampProto(time.Now().Add(time.Hour)),
+		RequestMatchType: cspb.RememberedConsentPreference_SUBSET,
 		RequestedScopes:  []string{"openid"},
 	}
 	scopeNotMatch := &cspb.RememberedConsentPreference{
@@ -1833,6 +1839,13 @@ func TestConsent_Hydra_RememberedConsentOrInformationRelease(t *testing.T) {
 			name: "not match",
 			remembered: map[string]*cspb.RememberedConsentPreference{
 				"notmatch": scopeNotMatch,
+			},
+			status: http.StatusOK,
+		},
+		{
+			name: "superset request not auto-approved",
+			remembered: map[string]*cspb.RememberedConsentPreference{
+				"superset_req": scopeSupersetRequest,
 			},
 			status: http.StatusOK,
 		},

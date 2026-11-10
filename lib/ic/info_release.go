@@ -609,7 +609,7 @@ func findRememberedConsent(store storage.Store, requestedScope []string, subject
 			matchSame = rcp
 		}
 
-		if sco.IsSubset(reqScope) {
+		if rcp.RequestMatchType == cspb.RememberedConsentPreference_SUBSET && reqScope.IsSubset(sco) {
 			matchSubset = rcp
 		}
 	}

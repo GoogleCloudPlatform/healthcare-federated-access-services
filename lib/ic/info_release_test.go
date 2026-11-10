@@ -1017,6 +1017,68 @@ func TestAcceptInformationRelease_Hydra_Endpoint(t *testing.T) {
 	}
 }
 
+func TestAcceptInformationRelease_Hydra_Accept_UncheckedScopesDropped(t *testing.T) {
+	s, _, _, h, _, err := setupHydraTest()
+	if err != nil {
+		t.Fatalf("setupHydraTest() failed: %v", err)
+	}
+
+	const requestedScope = "openid profile account_admin link"
+	tokState := &cpb.LoginState{
+		Realm:            storage.DefaultRealm,
+		Scope:            requestedScope,
+		ConsentChallenge: consentChallenge,
+		Subject:          LoginSubject,
+		ClientName:       "test-client",
+	}
+	if err := s.store.Write(storage.LoginStateDatatype, storage.DefaultRealm, storage.DefaultUser, authTokenStateID, storage.LatestRev, tokState, nil); err != nil {
+		t.Fatalf("Write LoginState failed: %v", err)
+	}
+
+	acct := &cpb.Account{
+		Properties: &cpb.AccountProperties{Subject: LoginSubject},
+		State:      "ACTIVE",
+		ConnectedAccounts: []*cpb.ConnectedAccount{
+			{
+				Properties: &cpb.AccountProperties{
+					Subject: "foo@bar.com",
+				},
+			},
+		},
+	}
+	if err := s.store.Write(storage.AccountDatatype, storage.DefaultRealm, storage.DefaultUser, LoginSubject, storage.LatestRev, acct, nil); err != nil {
+		t.Fatalf("Write Account failed: %v", err)
+	}
+
+	h.Clear()
+	h.AcceptConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraURL}
+
+	// User submits consent form with profile checked, but account_admin and link unchecked.
+	query := url.Values{
+		"state":        {authTokenStateID},
+		"profile.name": {"on"},
+		"remember":     {"remember-none"},
+	}
+	u := "https://" + domain + acceptInformationReleasePath
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, u, bytes.NewBufferString(query.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	s.Handler.ServeHTTP(w, r)
+
+	resp := w.Result()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("resp.StatusCode = %d, want %d", resp.StatusCode, http.StatusSeeOther)
+	}
+	if h.AcceptConsentReq == nil {
+		t.Fatalf("AcceptConsentReq is nil")
+	}
+
+	wantGranted := []string{"openid", "profile"}
+	if diff := cmp.Diff(wantGranted, h.AcceptConsentReq.GrantedScope); len(diff) != 0 {
+		t.Errorf("AcceptConsentReq.GrantedScope (-want, +got): %s", diff)
+	}
+}
+
 func TestAcceptInformationRelease_Hydra_InvalidState(t *testing.T) {
 	s, cfg, _, h, _, err := setupHydraTest()
 	if err != nil {
@@ -1267,8 +1329,18 @@ func Test_findRememberedConsent(t *testing.T) {
 				"expired": expired,
 				"a1a2":    scopeA1A2,
 			},
-			requestedScope: []string{"a1", "a2", "a3"},
+			requestedScope: []string{"a2"},
 			want:           scopeA1A2,
+		},
+		{
+			name: "superset scope not matched",
+			remembered: map[string]*cspb.RememberedConsentPreference{
+				"expired": expired,
+				"a1a2":    scopeA1A2,
+				"a1":      scopeA1,
+			},
+			requestedScope: []string{"a1", "a2", "a3"},
+			want:           nil,
 		},
 		{
 			name: "no match",
@@ -1277,7 +1349,7 @@ func Test_findRememberedConsent(t *testing.T) {
 				"a1a2":    scopeA1A2,
 				"a1":      scopeA1,
 			},
-			requestedScope: []string{"a2"},
+			requestedScope: []string{"a3"},
 			want:           nil,
 		},
 	}

@@ -209,6 +209,7 @@ func (s *Service) hydraConsentSkipInformationReleasePage(r *http.Request, stateI
 	if err != nil {
 		return "", status.Errorf(codes.Internal, "skip information release page accountToIdentity() failed: %v", err)
 	}
+	id.Scope = state.Scope
 
 	redirect, err := s.hydraAcceptConsent(id, state)
 	if err != nil {
@@ -308,9 +309,14 @@ func (s *Service) hydraAcceptConsent(id *ga4gh.Identity, state *cpb.LoginState) 
 	tokenID := uuid.New()
 	m["tid"] = tokenID
 
+	var grantedScope []string
+	if len(id.Scope) > 0 {
+		grantedScope = strings.Split(id.Scope, " ")
+	}
+
 	req := &hydraapi.HandledConsentRequest{
 		GrantedAudience: state.Audience,
-		GrantedScope:    strings.Split(state.Scope, " "),
+		GrantedScope:    grantedScope,
 		Session: &hydraapi.ConsentRequestSessionData{
 			IDToken: m,
 			AccessToken: map[string]interface{}{
