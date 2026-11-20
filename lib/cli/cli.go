@@ -17,6 +17,7 @@
 package cli
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -162,7 +163,7 @@ func (h *RegisterHandler) Get(r *http.Request, name string) (proto.Message, erro
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "decrypt secret failed: %v", err)
 	}
-	if secret != string(decrypted) {
+	if subtle.ConstantTimeCompare([]byte(secret), decrypted) != 1 {
 		if err := h.store.DeleteTx(storage.CliAuthDatatype, getRealm(r), storage.DefaultUser, name, storage.LatestRev, h.tx); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to remove registration")
 		}

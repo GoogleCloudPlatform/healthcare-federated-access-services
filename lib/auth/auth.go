@@ -22,6 +22,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -343,7 +344,7 @@ func (s *Checker) verifyClientCredentials(client, secret string, require Require
 	}
 
 	// Check that the client secret match the client ID.
-	if want != secret {
+	if subtle.ConstantTimeCompare([]byte(want), []byte(secret)) != 1 {
 		return errutil.WithErrorReason(errSecretMismatch, status.Error(codes.Unauthenticated, "requires a valid client secret"))
 	}
 
