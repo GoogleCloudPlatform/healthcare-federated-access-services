@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gorilla/mux" /* copybara-comment */
 	"google.golang.org/grpc/codes" /* copybara-comment */
 	"google.golang.org/grpc/status" /* copybara-comment */
 	"github.com/golang/protobuf/jsonpb" /* copybara-comment */
@@ -261,6 +262,11 @@ func (h *scimUser) Setup(r *http.Request, tx storage.Tx) (int, error) {
 	auth, err := auth.FromContext(r.Context())
 	if err != nil {
 		return http.StatusUnauthorized, err
+	}
+	// Non-admin callers may only access their own account. The {name} path variable is not covered
+	// by the ownership check in the auth middleware (which only inspects {user}), so enforce it here.
+	if name := mux.Vars(r)["name"]; len(name) != 0 && !auth.IsAdmin && (auth.ID == nil || name != auth.ID.Subject) {
+		return http.StatusUnauthorized, status.Errorf(codes.Unauthenticated, "user in path does not match token")
 	}
 	if r.Method == http.MethodPatch {
 		if err := jsonpb.Unmarshal(r.Body, h.input); err != nil && err != io.EOF {
