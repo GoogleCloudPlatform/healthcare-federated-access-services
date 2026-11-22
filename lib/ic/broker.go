@@ -283,6 +283,12 @@ func (s *Service) doFinishLogin(r *http.Request) (_ *challenge, _ *htmlPageOrRed
 		return challenge, nil, status.Errorf(codes.Unauthenticated, "invalid login state parameter")
 	}
 
+	// The realm in the redirect path is caller-controlled; it must match the realm stored when the
+	// login started, otherwise the login could complete against a different realm's config.
+	if realm := getRealm(r); realm != loginState.Realm {
+		return challenge, nil, status.Errorf(codes.Unauthenticated, "request realm does not match login state, want %q, got %q", loginState.Realm, realm)
+	}
+
 	if len(code) == 0 && len(idToken) == 0 && !s.idpUsesClientLoginPage(loginState.Provider, loginState.Realm, cfg) {
 		return challenge, nil, status.Errorf(codes.Unauthenticated, "missing auth code")
 	}

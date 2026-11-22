@@ -1507,7 +1507,7 @@ func sendFinishLogin(s *Service, cfg *pb.IcConfig, h *fakehydra.Server, idp, cod
 	h.RejectLoginResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraURL}
 
 	// Send Request.
-	path := strings.ReplaceAll(finishLoginPath, "{name}", idp)
+	path := strings.ReplaceAll(strings.ReplaceAll(finishLoginPath, "{realm}", storage.DefaultRealm), "{name}", idp)
 	query := fmt.Sprintf("?code=%s&state=%s", code, state)
 	u := "https://" + domain + path + query
 	w := httptest.NewRecorder()
@@ -1640,6 +1640,43 @@ func TestFinishLogin_Hydra_Error_AuthCode(t *testing.T) {
 
 	if h.RejectLoginReq.Code != http.StatusUnauthorized {
 		t.Errorf("RejectLoginReq.Code = %d, wants %d", h.RejectLoginReq.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestFinishLogin_Hydra_Error_RealmMismatch(t *testing.T) {
+	s, _, _, h, _, err := setupHydraTest()
+	if err != nil {
+		t.Fatalf("setupHydraTest() failed: %v", err)
+	}
+
+	// Login was started in realm "test", but the redirect path targets the default realm.
+	login := &cpb.LoginState{
+		Provider:       idpName,
+		Realm:          "test",
+		LoginChallenge: loginChallenge,
+		Step:           cpb.LoginState_LOGIN,
+	}
+	if err := s.store.Write(storage.LoginStateDatatype, storage.DefaultRealm, storage.DefaultUser, loginStateID, storage.LatestRev, login, nil); err != nil {
+		t.Fatalf("write LoginState failed: %v", err)
+	}
+	h.Clear()
+	h.AcceptLoginResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraURL}
+	h.RejectLoginResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraURL}
+
+	path := strings.ReplaceAll(strings.ReplaceAll(finishLoginPath, "{realm}", storage.DefaultRealm), "{name}", idpName)
+	u := "https://" + domain + path + fmt.Sprintf("?code=%s&state=%s", "non-admin,cid", loginStateID)
+	w := httptest.NewRecorder()
+	s.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, u, nil))
+	resp := w.Result()
+
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Errorf("resp.StatusCode = %d, wants %d", resp.StatusCode, http.StatusSeeOther)
+	}
+	if h.AcceptLoginReq != nil {
+		t.Errorf("AcceptLoginReq = %v, wants nil", h.AcceptLoginReq)
+	}
+	if h.RejectLoginReq == nil || h.RejectLoginReq.Code != http.StatusUnauthorized {
+		t.Errorf("RejectLoginReq = %v, wants code %d", h.RejectLoginReq, http.StatusUnauthorized)
 	}
 }
 
