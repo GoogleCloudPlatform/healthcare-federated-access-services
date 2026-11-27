@@ -89,6 +89,8 @@ const (
 
 var (
 	ttlRE = regexp.MustCompile(`^[0-9]+[smhdw]$`)
+	// Matches UUID client IDs as well as standard resource names (for non-UUID client IDs and legacy subject-keyed consents).
+	consentIDRE = regexp.MustCompile(`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z][-_A-Za-z0-9\.]{1,30}[A-Za-z0-9])$`)
 
 	defaultTTL             = 1 * time.Hour
 	defaultMaxRequestedTTL = 14 * 24 * time.Hour
@@ -1551,7 +1553,7 @@ func registerHandlers(r *mux.Router, s *Service) {
 	// consents service endpoints
 	consentService := s.consentService()
 	r.HandleFunc(listConsentPath, auth.MustWithAuth(handlerfactory.MakeHandler(s.GetStore(), consentsapi.ListConsentsFactory(consentService, listConsentPath)), s.checker, auth.RequireUserTokenClientCredential)).Methods(http.MethodGet)
-	r.HandleFunc(deleteConsentPath, auth.MustWithAuth(handlerfactory.MakeHandler(s.GetStore(), consentsapi.DeleteConsentFactory(consentService, deleteConsentPath, false)), s.checker, auth.RequireUserTokenClientCredential)).Methods(http.MethodDelete)
+	r.HandleFunc(deleteConsentPath, auth.MustWithAuth(s.deleteConsentHandler(), s.checker, auth.RequireUserTokenClientCredential)).Methods(http.MethodDelete)
 
 	// audit logs endpoints
 	r.HandleFunc(auditlogsPath, auth.MustWithAuth(handlerfactory.MakeHandler(s.store, auditlogsapi.ListAuditlogsPathFactory(auditlogsPath, s.auditlogs)), s.checker, auth.RequireUserTokenClientCredential)).Methods(http.MethodGet)
@@ -1563,4 +1565,12 @@ func registerHandlers(r *mux.Router, s *Service) {
 	if s.hydraPublicURLProxy != nil {
 		r.HandleFunc(oauthTokenPath, s.hydraPublicURLProxy.HydraOAuthToken).Methods(http.MethodPost)
 	}
+}
+
+func (s *Service) deleteConsentHandler() http.HandlerFunc {
+	opts := consentsapi.DeleteConsentFactory(s.consentService(), deleteConsentPath, false)
+	opts.NameChecker = map[string]*regexp.Regexp{
+		"consent_id": consentIDRE,
+	}
+	return handlerfactory.MakeHandler(s.GetStore(), opts)
 }

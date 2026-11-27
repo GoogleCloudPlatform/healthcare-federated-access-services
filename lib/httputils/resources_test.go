@@ -16,6 +16,7 @@ package httputils
 
 import (
 	"regexp"
+	"sync"
 	"testing"
 )
 
@@ -61,6 +62,31 @@ func Test_CheckName(t *testing.T) {
 		if err := CheckName(tc.field, tc.name, tc.res); (err != nil) != tc.wantErr {
 			t.Errorf("%v: CheckName(%q,%q,%v) = %v, want non-nil err %v", tc.desc, tc.field, tc.name, tc.res, err, tc.wantErr)
 		}
+	}
+}
+
+func Test_CheckName_ConcurrentSharedMap(t *testing.T) {
+	shared := map[string]*regexp.Regexp{
+		"consent_id": regexp.MustCompile(`^[0-9a-f-]+$`),
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := CheckName("realm", "test-realm", shared); err != nil {
+				t.Errorf("CheckName(realm) failed: %v", err)
+			}
+			if err := CheckName("consent_id", "11111111-1111-1111-1111-111111111111", shared); err != nil {
+				t.Errorf("CheckName(consent_id) failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if _, mutated := shared["realm"]; mutated {
+		t.Errorf("CheckName mutated shared regex map by inserting %q", "realm")
 	}
 }
 

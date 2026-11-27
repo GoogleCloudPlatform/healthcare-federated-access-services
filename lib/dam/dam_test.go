@@ -28,11 +28,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp" /* copybara-comment */
 	"github.com/google/go-cmp/cmp/cmpopts" /* copybara-comment */
+	"github.com/gorilla/mux" /* copybara-comment */
 	"google.golang.org/grpc/codes" /* copybara-comment */
 	"google.golang.org/grpc/status" /* copybara-comment */
 	"github.com/coreos/go-oidc" /* copybara-comment */
@@ -2598,7 +2600,7 @@ func sendHydraConsent(t *testing.T, s *Service, h *fakehydra.Server, dataset boo
 
 	h.GetConsentRequestResp = &hydraapi.ConsentRequest{
 		Subject: "sub",
-		Client:  &hydraapi.Client{Name: "test-client"},
+		Client:  &hydraapi.Client{ClientID: "cid", Name: "test-client"},
 		Context: map[string]interface{}{hydra.StateIDKey: stateID},
 	}
 	h.AcceptConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
@@ -2705,7 +2707,7 @@ func TestHydraConsent_HasRemembered(t *testing.T) {
 		ReleaseType:      cspb.RememberedConsentPreference_ANYTHING_NEEDED,
 	}
 
-	err = s.store.Write(storage.RememberedConsentDatatype, "test", "sub", "sub", storage.LatestRev, rcp, nil)
+	err = s.store.Write(storage.RememberedConsentDatatype, "test", "sub", "cid", storage.LatestRev, rcp, nil)
 	if err != nil {
 		t.Fatalf("write remember consent failed: %v", err)
 	}
@@ -2733,6 +2735,503 @@ func TestHydraConsent_HasRemembered(t *testing.T) {
 	if diff := cmp.Diff(want, h.AcceptConsentReq); len(diff) != 0 {
 		t.Errorf("AcceptConsentReq (-want +got): %s", diff)
 	}
+}
+
+func TestHydraConsent_RememberedConsentPerClient(t *testing.T) {
+	const (
+		clientAID = "11111111-1111-1111-1111-111111111111"
+		clientBID = "22222222-2222-2222-2222-222222222222"
+	)
+
+	sendConsent := func(t *testing.T, s *Service, h *fakehydra.Server, stateID, challenge, clientID, clientName string) *http.Response {
+		t.Helper()
+		h.Clear()
+		login := &pb.ResourceTokenRequestState{
+			Subject:           "sub",
+			ConsentChallenge:  challenge,
+			Ttl:               int64(time.Hour),
+			Broker:            testBroker,
+			Realm:             "test",
+			RequestedAudience: []string{clientID},
+			RequestedScope:    []string{"openid"},
+			ClientId:          clientID,
+			ClientName:        clientName,
+			Type:              pb.ResourceTokenRequestState_DATASET,
+			Resources: []*pb.ResourceTokenRequestState_Resource{
+				{
+					Realm:    storage.DefaultRealm,
+					Resource: "ga4gh-apis",
+					View:     "gcs_read",
+					Role:     "viewer",
+				},
+			},
+		}
+		if err := s.store.Write(storage.ResourceTokenRequestStateDataType, storage.DefaultRealm, storage.DefaultUser, stateID, storage.LatestRev, login, nil); err != nil {
+			t.Fatalf("store.Write loginState failed: %v", err)
+		}
+		h.GetConsentRequestResp = &hydraapi.ConsentRequest{
+			Subject: "sub",
+			Client:  &hydraapi.Client{ClientID: clientID, Name: clientName},
+			Context: map[string]any{hydra.StateIDKey: stateID},
+		}
+		h.AcceptConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, damURL+hydraConsentPath+"?consent_challenge="+challenge, nil)
+		s.Handler.ServeHTTP(w, r)
+		return w.Result()
+	}
+
+	writeConsent := func(t *testing.T, s *Service, itemID, clientName string, expire time.Time) {
+		t.Helper()
+		rcp := &cspb.RememberedConsentPreference{
+			ClientName:       clientName,
+			CreateTime:       timeutil.TimestampProto(time.Now()),
+			ExpireTime:       timeutil.TimestampProto(expire),
+			RequestMatchType: cspb.RememberedConsentPreference_ANYTHING,
+			ReleaseType:      cspb.RememberedConsentPreference_ANYTHING_NEEDED,
+		}
+		if err := s.store.Write(storage.RememberedConsentDatatype, "test", "sub", itemID, storage.LatestRev, rcp, nil); err != nil {
+			t.Fatalf("write remember consent failed: %v", err)
+		}
+	}
+
+	t.Run("different client does not inherit remembered consent", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		writeConsent(t, s, clientAID, "client-a", time.Now().Add(rememberedConsentExpires))
+
+		resp := sendConsent(t, s, h, "cs-b", "cc-b", clientBID, "client-b")
+		if resp.StatusCode != http.StatusOK || h.AcceptConsentReq != nil {
+			t.Errorf("client-b should prompt user: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+	})
+
+	t.Run("multiple clients keep independent remembered consents", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		exp := time.Now().Add(rememberedConsentExpires)
+		writeConsent(t, s, clientAID, "client-a", exp)
+		writeConsent(t, s, clientBID, "client-b", exp)
+
+		if resp := sendConsent(t, s, h, "cs-a", "cc-a", clientAID, "client-a"); resp.StatusCode != http.StatusSeeOther || h.AcceptConsentReq == nil {
+			t.Errorf("client-a should auto-approve: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+		if resp := sendConsent(t, s, h, "cs-b", "cc-b", clientBID, "client-b"); resp.StatusCode != http.StatusSeeOther || h.AcceptConsentReq == nil {
+			t.Errorf("client-b should auto-approve: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+	})
+
+	t.Run("stored client name mismatch does not auto-approve", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		writeConsent(t, s, clientAID, "old-client-name", time.Now().Add(rememberedConsentExpires))
+
+		resp := sendConsent(t, s, h, "cs-rename", "cc-rename", clientAID, "client-a")
+		if resp.StatusCode != http.StatusOK || h.AcceptConsentReq != nil {
+			t.Errorf("mismatched stored ClientName should prompt user: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+	})
+
+	t.Run("mismatched or missing consent identity fails closed", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			stateSubject    string
+			stateClientID   string
+			stateClientName string
+			consentSubject  string
+			consentClient   *hydraapi.Client
+			wantRejectCode  int64
+		}{
+			{
+				name:            "nil consent client",
+				stateSubject:    "sub",
+				stateClientID:   clientAID,
+				stateClientName: "client-a",
+				consentSubject:  "sub",
+				consentClient:   nil,
+				wantRejectCode:  http.StatusBadRequest,
+			},
+			{
+				name:            "empty state subject",
+				stateSubject:    "",
+				stateClientID:   clientAID,
+				stateClientName: "client-a",
+				consentSubject:  "",
+				consentClient:   &hydraapi.Client{ClientID: clientAID, Name: "client-a"},
+				wantRejectCode:  http.StatusForbidden,
+			},
+			{
+				name:            "empty client ID",
+				stateSubject:    "sub",
+				stateClientID:   "",
+				stateClientName: "client-a",
+				consentSubject:  "sub",
+				consentClient:   &hydraapi.Client{ClientID: "", Name: "client-a"},
+				wantRejectCode:  http.StatusForbidden,
+			},
+			{
+				name:            "empty client name",
+				stateSubject:    "sub",
+				stateClientID:   clientAID,
+				stateClientName: "",
+				consentSubject:  "sub",
+				consentClient:   &hydraapi.Client{ClientID: clientAID, Name: ""},
+				wantRejectCode:  http.StatusForbidden,
+			},
+			{
+				name:            "mismatched subject",
+				stateSubject:    "sub",
+				stateClientID:   clientAID,
+				stateClientName: "client-a",
+				consentSubject:  "other-sub",
+				consentClient:   &hydraapi.Client{ClientID: clientAID, Name: "client-a"},
+				wantRejectCode:  http.StatusForbidden,
+			},
+			{
+				name:            "mismatched client ID",
+				stateSubject:    "sub",
+				stateClientID:   clientAID,
+				stateClientName: "client-a",
+				consentSubject:  "sub",
+				consentClient:   &hydraapi.Client{ClientID: clientBID, Name: "client-a"},
+				wantRejectCode:  http.StatusForbidden,
+			},
+			{
+				name:            "mismatched client name",
+				stateSubject:    "sub",
+				stateClientID:   clientAID,
+				stateClientName: "client-a",
+				consentSubject:  "sub",
+				consentClient:   &hydraapi.Client{ClientID: clientAID, Name: "client-b"},
+				wantRejectCode:  http.StatusForbidden,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _, _, h, _, err := setupHydraTest(true)
+				if err != nil {
+					t.Fatalf("setupHydraTest() failed: %v", err)
+				}
+				writeConsent(t, s, tc.stateClientID, tc.stateClientName, time.Now().Add(rememberedConsentExpires))
+
+				login := &pb.ResourceTokenRequestState{
+					Subject:           tc.stateSubject,
+					ConsentChallenge:  "original-challenge",
+					Ttl:               int64(time.Hour),
+					Broker:            testBroker,
+					Realm:             "test",
+					RequestedAudience: []string{tc.stateClientID},
+					RequestedScope:    []string{"openid"},
+					ClientId:          tc.stateClientID,
+					ClientName:        tc.stateClientName,
+					Type:              pb.ResourceTokenRequestState_DATASET,
+				}
+				if err := s.store.Write(storage.ResourceTokenRequestStateDataType, storage.DefaultRealm, storage.DefaultUser, "cs-bad", storage.LatestRev, login, nil); err != nil {
+					t.Fatalf("store.Write loginState failed: %v", err)
+				}
+				h.GetConsentRequestResp = &hydraapi.ConsentRequest{
+					Subject: tc.consentSubject,
+					Client:  tc.consentClient,
+					Context: map[string]any{hydra.StateIDKey: "cs-bad"},
+				}
+				h.AcceptConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+				h.RejectConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodGet, damURL+hydraConsentPath+"?consent_challenge=cc-bad", nil)
+				s.Handler.ServeHTTP(w, r)
+
+				if w.Code != http.StatusSeeOther || h.AcceptConsentReq != nil || h.RejectConsentReq == nil || h.RejectConsentReq.Code != tc.wantRejectCode {
+					t.Errorf("got status=%d acceptReq=%v rejectReq=%+v, want redirect with reject code %d", w.Code, h.AcceptConsentReq, h.RejectConsentReq, tc.wantRejectCode)
+				}
+				gotState := &pb.ResourceTokenRequestState{}
+				if err := s.store.Read(storage.ResourceTokenRequestStateDataType, storage.DefaultRealm, storage.DefaultUser, "cs-bad", storage.LatestRev, gotState); err != nil {
+					t.Fatalf("store.Read loginState failed: %v", err)
+				}
+				if gotState.ConsentChallenge != "original-challenge" {
+					t.Errorf("ConsentChallenge = %q, want %q (must not overwrite on mismatch)", gotState.ConsentChallenge, "original-challenge")
+				}
+			})
+		}
+	})
+
+	t.Run("mismatched identity fails closed when skipInformationReleasePage is true", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		s.skipInformationReleasePage = true
+
+		login := &pb.ResourceTokenRequestState{
+			Subject:           "sub",
+			ConsentChallenge:  "original-challenge",
+			Ttl:               int64(time.Hour),
+			Broker:            testBroker,
+			Realm:             "test",
+			RequestedAudience: []string{clientAID},
+			RequestedScope:    []string{"openid"},
+			ClientId:          clientAID,
+			ClientName:        "client-a",
+			Type:              pb.ResourceTokenRequestState_DATASET,
+		}
+		if err := s.store.Write(storage.ResourceTokenRequestStateDataType, storage.DefaultRealm, storage.DefaultUser, "cs-skip-bad", storage.LatestRev, login, nil); err != nil {
+			t.Fatalf("store.Write loginState failed: %v", err)
+		}
+		h.GetConsentRequestResp = &hydraapi.ConsentRequest{
+			Subject: "sub",
+			Client:  &hydraapi.Client{ClientID: clientBID, Name: "client-a"},
+			Context: map[string]any{hydra.StateIDKey: "cs-skip-bad"},
+		}
+		h.AcceptConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+		h.RejectConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, damURL+hydraConsentPath+"?consent_challenge=cc-skip-bad", nil)
+		s.Handler.ServeHTTP(w, r)
+
+		if w.Code != http.StatusSeeOther || h.AcceptConsentReq != nil || h.RejectConsentReq == nil || h.RejectConsentReq.Code != http.StatusForbidden {
+			t.Errorf("skipInformationReleasePage mismatch: status=%d acceptReq=%v rejectReq=%+v, want 403 reject", w.Code, h.AcceptConsentReq, h.RejectConsentReq)
+		}
+	})
+
+	t.Run("expired remembered consent is evicted and prompts user", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		writeConsent(t, s, clientAID, "client-a", time.Now().Add(-time.Hour))
+
+		resp := sendConsent(t, s, h, "cs-exp", "cc-exp", clientAID, "client-a")
+		if resp.StatusCode != http.StatusOK || h.AcceptConsentReq != nil {
+			t.Errorf("expired consent should prompt user: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+		got := &cspb.RememberedConsentPreference{}
+		if err := s.store.Read(storage.RememberedConsentDatatype, "test", "sub", clientAID, storage.LatestRev, got); err == nil || !storage.ErrNotFound(err) {
+			t.Errorf("expired RememberedConsent should be deleted, got err = %v", err)
+		}
+	})
+
+	t.Run("unexpired legacy subject-keyed consent does not auto-approve and stays in store", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		writeConsent(t, s, "sub", "client-a", time.Now().Add(rememberedConsentExpires))
+
+		resp := sendConsent(t, s, h, "cs-leg-active", "cc-leg-active", clientAID, "client-a")
+		if resp.StatusCode != http.StatusOK || h.AcceptConsentReq != nil {
+			t.Errorf("unexpired legacy consent should not auto-approve: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+		got := &cspb.RememberedConsentPreference{}
+		if err := s.store.Read(storage.RememberedConsentDatatype, "test", "sub", "sub", storage.LatestRev, got); err != nil {
+			t.Errorf("unexpired legacy RememberedConsent should remain revocable in store, got err = %v", err)
+		}
+	})
+
+	t.Run("expired legacy subject-keyed consent does not auto-approve and is evicted", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		writeConsent(t, s, "sub", "client-a", time.Now().Add(-time.Hour))
+
+		resp := sendConsent(t, s, h, "cs-leg", "cc-leg", clientAID, "client-a")
+		if resp.StatusCode != http.StatusOK || h.AcceptConsentReq != nil {
+			t.Errorf("legacy consent should not auto-approve: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+		got := &cspb.RememberedConsentPreference{}
+		if err := s.store.Read(storage.RememberedConsentDatatype, "test", "sub", "sub", storage.LatestRev, got); err == nil || !storage.ErrNotFound(err) {
+			t.Errorf("expired legacy RememberedConsent should be deleted, got err = %v", err)
+		}
+	})
+
+	t.Run("nil ExpireTime on per-client and legacy records is evicted without panicking", func(t *testing.T) {
+		s, _, _, h, _, err := setupHydraTest(true)
+		if err != nil {
+			t.Fatalf("setupHydraTest() failed: %v", err)
+		}
+		nilExp := &cspb.RememberedConsentPreference{
+			ClientName:       "client-a",
+			RequestMatchType: cspb.RememberedConsentPreference_ANYTHING,
+			ReleaseType:      cspb.RememberedConsentPreference_ANYTHING_NEEDED,
+		}
+		for _, id := range []string{"sub", clientAID} {
+			if err := s.store.Write(storage.RememberedConsentDatatype, "test", "sub", id, storage.LatestRev, nilExp, nil); err != nil {
+				t.Fatalf("write nil-ExpireTime consent %q failed: %v", id, err)
+			}
+		}
+
+		resp := sendConsent(t, s, h, "cs-nilexp", "cc-nilexp", clientAID, "client-a")
+		if resp.StatusCode != http.StatusOK || h.AcceptConsentReq != nil {
+			t.Errorf("nil ExpireTime consent should prompt user: status=%d acceptReq=%v", resp.StatusCode, h.AcceptConsentReq)
+		}
+		for _, id := range []string{"sub", clientAID} {
+			got := &cspb.RememberedConsentPreference{}
+			if err := s.store.Read(storage.RememberedConsentDatatype, "test", "sub", id, storage.LatestRev, got); err == nil || !storage.ErrNotFound(err) {
+				t.Errorf("nil-ExpireTime RememberedConsent %q should be deleted, got err = %v", id, err)
+			}
+		}
+	})
+
+	t.Run("legacy cleanup storage errors reject consent with 500", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			readErr   error
+			deleteErr error
+		}{
+			{
+				name:    "legacy ReadTx error",
+				readErr: status.Errorf(codes.Unavailable, "injected read error"),
+			},
+			{
+				name:      "legacy DeleteTx error",
+				deleteErr: status.Errorf(codes.Unavailable, "injected delete error"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _, _, h, _, err := setupHydraTest(true)
+				if err != nil {
+					t.Fatalf("setupHydraTest() failed: %v", err)
+				}
+				if tc.deleteErr != nil {
+					writeConsent(t, s, "sub", "client-a", time.Now().Add(-time.Hour))
+				}
+				s.store = &errLegacyConsentStore{
+					Store:     s.store,
+					readErr:   tc.readErr,
+					deleteErr: tc.deleteErr,
+				}
+				h.RejectConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+
+				resp := sendConsent(t, s, h, "cs-leg-err", "cc-leg-err", clientAID, "client-a")
+				if resp.StatusCode != http.StatusSeeOther || h.AcceptConsentReq != nil || h.RejectConsentReq == nil || h.RejectConsentReq.Code != http.StatusInternalServerError {
+					t.Errorf("%s: status=%d acceptReq=%v rejectReq=%+v, want 500 reject", tc.name, resp.StatusCode, h.AcceptConsentReq, h.RejectConsentReq)
+				}
+			})
+		}
+	})
+}
+
+type errLegacyConsentStore struct {
+	storage.Store
+	readErr   error
+	deleteErr error
+}
+
+func (e *errLegacyConsentStore) ReadTx(datatype, realm, user, id string, rev int64, content proto.Message, tx storage.Tx) error {
+	if e.readErr != nil && datatype == storage.RememberedConsentDatatype && id == user {
+		return e.readErr
+	}
+	return e.Store.ReadTx(datatype, realm, user, id, rev, content, tx)
+}
+
+func (e *errLegacyConsentStore) DeleteTx(datatype, realm, user, id string, rev int64, tx storage.Tx) error {
+	if e.deleteErr != nil && datatype == storage.RememberedConsentDatatype && id == user {
+		return e.deleteErr
+	}
+	return e.Store.DeleteTx(datatype, realm, user, id, rev, tx)
+}
+
+func TestDeleteConsent_UUIDAndLegacy(t *testing.T) {
+	s, cfg, sec, _, iss, err := setupHydraTest(false)
+	if err != nil {
+		t.Fatalf("setupHydraTest() failed: %v", err)
+	}
+
+	clientName := "test_client"
+	cli := cfg.Clients[clientName]
+	user := "non-admin"
+
+	tests := []struct {
+		name      string
+		consentID string
+		wantCode  int
+	}{
+		{
+			name:      "UUID client ID",
+			consentID: cli.ClientId,
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "non-UUID client ID",
+			consentID: "cid",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "30-char legacy subject ID",
+			consentID: "dam_1234567890abcdef1234567890",
+			wantCode:  http.StatusOK,
+		},
+		{
+			name:      "invalid consent ID",
+			consentID: "x",
+			wantCode:  http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			rcp := &cspb.RememberedConsentPreference{
+				ClientName:       clientName,
+				CreateTime:       timeutil.TimestampProto(now),
+				ExpireTime:       timeutil.TimestampProto(now.Add(rememberedConsentExpires)),
+				RequestMatchType: cspb.RememberedConsentPreference_ANYTHING,
+				ReleaseType:      cspb.RememberedConsentPreference_ANYTHING_NEEDED,
+			}
+			if tc.wantCode == http.StatusOK {
+				if err := s.store.Write(storage.RememberedConsentDatatype, storage.DefaultRealm, user, tc.consentID, storage.LatestRev, rcp, nil); err != nil {
+					t.Fatalf("store.Write RememberedConsent failed: %v", err)
+				}
+			}
+
+			path := strings.ReplaceAll(deleteConsentPath, "{user}", user)
+			path = strings.ReplaceAll(path, "{consent_id}", tc.consentID)
+			resp := damSendTestRequest(t, http.MethodDelete, path, "", storage.DefaultRealm, user, cli.ClientId, sec.ClientSecrets[cli.ClientId], nil, s, iss)
+			if resp.StatusCode != tc.wantCode {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("DELETE %s status = %d, want %d, body = %s", path, resp.StatusCode, tc.wantCode, string(body))
+			}
+
+			if tc.wantCode == http.StatusOK {
+				got := &cspb.RememberedConsentPreference{}
+				if err := s.store.Read(storage.RememberedConsentDatatype, storage.DefaultRealm, user, tc.consentID, storage.LatestRev, got); err == nil || !storage.ErrNotFound(err) {
+					t.Errorf("RememberedConsent %q should be deleted, got err = %v", tc.consentID, err)
+				}
+			}
+		})
+	}
+
+	t.Run("concurrent deletes after startup do not race", func(t *testing.T) {
+		handler := s.deleteConsentHandler()
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r := httptest.NewRequest(http.MethodDelete, "/dam/v1alpha/"+storage.DefaultRealm+"/users/"+user+"/consents/x", nil)
+				r = mux.SetURLVars(r, map[string]string{
+					"realm":      storage.DefaultRealm,
+					"user":       user,
+					"consent_id": "x",
+				})
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != http.StatusBadRequest {
+					t.Errorf("concurrent DELETE status = %d, want %d", w.Code, http.StatusBadRequest)
+				}
+			}()
+		}
+		wg.Wait()
+	})
 }
 
 func TestHydraConsent_skipPage(t *testing.T) {
@@ -2969,10 +3468,12 @@ func TestAcceptInformationRelease(t *testing.T) {
 			}
 
 			rcp := &cspb.RememberedConsentPreference{}
-			err = s.store.Read(storage.RememberedConsentDatatype, "test", "sub", "sub", storage.LatestRev, rcp)
+			err = s.store.Read(storage.RememberedConsentDatatype, "test", "sub", "cid", storage.LatestRev, rcp)
 			if tc.remember {
 				if err != nil {
 					t.Errorf("read RememberedConsent failed: %v", err)
+				} else if rcp.ClientName != "test-client" {
+					t.Errorf("RememberedConsent.ClientName = %q, want %q", rcp.ClientName, "test-client")
 				}
 			} else {
 				if err == nil || !storage.ErrNotFound(err) {
@@ -2992,6 +3493,108 @@ func TestAcceptInformationRelease_Err(t *testing.T) {
 	resp := sendAcceptInformationRelease(t, s, h, "", "test", false, false)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("resp.StatusCode = %d, wants %d", resp.StatusCode, http.StatusBadRequest)
+	}
+
+	// Remembering consent with missing state/identity or failing Hydra accept must not persist a record.
+	hydraErrName := "consent_already_used"
+	for _, tc := range []struct {
+		name             string
+		stateID          string
+		subject          string
+		challenge        string
+		clientID         string
+		clientName       string
+		acceptConsentErr *hydraapi.GenericError
+		wantStatus       int
+		wantRejectCode   int64
+	}{
+		{
+			name:           "missing client ID",
+			stateID:        "cs-no-client-id",
+			subject:        "sub",
+			challenge:      consentChallenge,
+			clientName:     "test-client",
+			wantStatus:     http.StatusSeeOther,
+			wantRejectCode: http.StatusBadRequest,
+		},
+		{
+			name:           "missing client name",
+			stateID:        "cs-no-client-name",
+			subject:        "sub",
+			challenge:      consentChallenge,
+			clientID:       "cid",
+			wantStatus:     http.StatusSeeOther,
+			wantRejectCode: http.StatusBadRequest,
+		},
+		{
+			name:           "missing subject",
+			stateID:        "cs-no-subject",
+			challenge:      consentChallenge,
+			clientID:       "cid",
+			clientName:     "test-client",
+			wantStatus:     http.StatusSeeOther,
+			wantRejectCode: http.StatusBadRequest,
+		},
+		{
+			name:       "missing consent challenge",
+			stateID:    "cs-no-challenge",
+			subject:    "sub",
+			clientID:   "cid",
+			clientName: "test-client",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:             "Hydra accept error rolls back remembered consent",
+			stateID:          "cs-hydra-err",
+			subject:          "sub",
+			challenge:        consentChallenge,
+			clientID:         "cid",
+			clientName:       "test-client",
+			acceptConsentErr: &hydraapi.GenericError{Code: http.StatusConflict, Name: &hydraErrName},
+			wantStatus:       http.StatusSeeOther,
+			wantRejectCode:   http.StatusConflict,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, h, _, err := setupHydraTest(true)
+			if err != nil {
+				t.Fatalf("setupHydraTest() failed: %v", err)
+			}
+			h.AcceptConsentErr = tc.acceptConsentErr
+			h.RejectConsentResp = &hydraapi.RequestHandlerResponse{RedirectTo: hydraPublicURL}
+			badState := &pb.ResourceTokenRequestState{
+				Type:             pb.ResourceTokenRequestState_DATASET,
+				Subject:          tc.subject,
+				ConsentChallenge: tc.challenge,
+				Realm:            "test",
+				ClientId:         tc.clientID,
+				ClientName:       tc.clientName,
+			}
+			if err := s.store.Write(storage.ResourceTokenRequestStateDataType, storage.DefaultRealm, storage.DefaultUser, tc.stateID, storage.LatestRev, badState, nil); err != nil {
+				t.Fatalf("store.Write state failed: %v", err)
+			}
+			q := url.Values{}
+			q.Set("state", tc.stateID)
+			q.Set("remember", "remember-release-any")
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, damURL+acceptInformationReleasePath, bytes.NewBufferString(q.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			s.Handler.ServeHTTP(w, r)
+
+			if w.Code != tc.wantStatus {
+				t.Errorf("%s: status=%d, want %d", tc.name, w.Code, tc.wantStatus)
+			}
+			if tc.wantRejectCode != 0 && (h.RejectConsentReq == nil || h.RejectConsentReq.Code != tc.wantRejectCode) {
+				t.Errorf("%s: rejectReq=%+v, want reject code %d", tc.name, h.RejectConsentReq, tc.wantRejectCode)
+			}
+			res, err := s.store.MultiReadTx(storage.RememberedConsentDatatype, "test", storage.MatchAllUsers, storage.MatchAllIDs, nil, 0, 10, &cspb.RememberedConsentPreference{}, nil)
+			if err != nil {
+				t.Fatalf("MultiReadTx RememberedConsent failed: %v", err)
+			}
+			if len(res.Entries) != 0 {
+				t.Errorf("%s: persisted %d RememberedConsent entries, want 0", tc.name, len(res.Entries))
+			}
+		})
 	}
 }
 

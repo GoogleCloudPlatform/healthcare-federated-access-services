@@ -42,17 +42,12 @@ var (
 )
 
 func lookupFieldRE(field string, res map[string]*regexp.Regexp) *regexp.Regexp {
-	if res == nil {
-		res = make(map[string]*regexp.Regexp)
-	}
-
-	// TODO: move this block to caller.
-	if _, ok := res["realm"]; !ok {
-		res["realm"] = longNameRE
-	}
-
 	if r, ok := res[field]; ok {
 		return r
+	}
+
+	if field == "realm" {
+		return longNameRE
 	}
 
 	return nameRE

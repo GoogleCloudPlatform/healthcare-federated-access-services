@@ -41,21 +41,39 @@ const (
 )
 
 func (s *Service) hydraConsentRememberConsentOrInformationReleasePage(consent *hydraapi.ConsentRequest, stateID string, state *pb.ResourceTokenRequestState, tx storage.Tx) (*htmlPageOrRedirectURL, error) {
+	// Clean up expired legacy subject-keyed records so they are not orphaned past their TTL.
+	if state.ClientId != state.Subject {
+		legacy := &cspb.RememberedConsentPreference{}
+		err := s.store.ReadTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.Subject, storage.LatestRev, legacy, tx)
+		if err == nil {
+			if legacy.ExpireTime == nil || legacy.ExpireTime.Seconds < time.Now().Unix() {
+				if err := s.store.DeleteTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.Subject, storage.LatestRev, tx); err != nil {
+					return nil, status.Errorf(codes.Internal, "delete expired legacy remembered consent failed: %v", err)
+				}
+			}
+		} else if !storage.ErrNotFound(err) {
+			return nil, status.Errorf(codes.Internal, "read legacy remembered consent failed: %v", err)
+		}
+	}
 
 	rcp := &cspb.RememberedConsentPreference{}
-	err := s.store.ReadTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.Subject, storage.LatestRev, rcp, tx)
+	err := s.store.ReadTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.ClientId, storage.LatestRev, rcp, tx)
 	if err != nil && !storage.ErrNotFound(err) {
 		return nil, status.Errorf(codes.Internal, "read remembered consent failed: %v", err)
 	}
 
 	found := err == nil
 
-	if found && rcp.ExpireTime.Seconds < time.Now().Unix() {
-		err := s.store.DeleteTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.Subject, storage.LatestRev, tx)
+	if found && (rcp.ExpireTime == nil || rcp.ExpireTime.Seconds < time.Now().Unix()) {
+		err := s.store.DeleteTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.ClientId, storage.LatestRev, tx)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "delete expired remembered consent failed: %v", err)
 		}
 
+		found = false
+	}
+
+	if found && rcp.ClientName != state.ClientName {
 		found = false
 	}
 
@@ -154,6 +172,11 @@ func (s *Service) acceptInformationRelease(r *http.Request) (_, _ string, ferr e
 		return "", "", status.Errorf(codes.Unavailable, "accept info release transaction creation failed: %v", err)
 	}
 	defer func() {
+		if ferr != nil {
+			if err := tx.Rollback(); err != nil {
+				glog.Errorf("accept info release transaction rollback failed: %v", err)
+			}
+		}
 		err := tx.Finish()
 		if ferr == nil && err != nil {
 			ferr = status.Errorf(codes.Internal, "accept info release transaction finish failed: %v", err)
@@ -167,10 +190,16 @@ func (s *Service) acceptInformationRelease(r *http.Request) (_, _ string, ferr e
 	}
 
 	challenge := state.ConsentChallenge
+	if challenge == "" || state.Subject == "" {
+		return challenge, "", status.Errorf(codes.InvalidArgument, "accept info release missing consent state")
+	}
 
 	// if the consent need to be remembered
 	now := time.Now()
 	if remember {
+		if state.ClientId == "" || state.ClientName == "" {
+			return challenge, "", status.Errorf(codes.InvalidArgument, "accept info release missing client identity")
+		}
 		rcp := &cspb.RememberedConsentPreference{
 			ClientName:       state.ClientName,
 			CreateTime:       timeutil.TimestampProto(now),
@@ -179,7 +208,7 @@ func (s *Service) acceptInformationRelease(r *http.Request) (_, _ string, ferr e
 			ReleaseType:      cspb.RememberedConsentPreference_ANYTHING_NEEDED,
 		}
 
-		err = s.store.WriteTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.Subject, storage.LatestRev, rcp, nil, tx)
+		err = s.store.WriteTx(storage.RememberedConsentDatatype, state.Realm, state.Subject, state.ClientId, storage.LatestRev, rcp, nil, tx)
 		if err != nil {
 			return challenge, "", status.Errorf(codes.Internal, "accept info release datastore write remember consent failed: %v", err)
 		}

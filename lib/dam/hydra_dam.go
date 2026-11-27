@@ -143,6 +143,10 @@ func (s *Service) HydraConsent(w http.ResponseWriter, r *http.Request) {
 
 // hydraConsent returns redirect and status error
 func (s *Service) hydraConsent(challenge string, consent *hydraapi.ConsentRequest) (_ *htmlPageOrRedirectURL, ferr error) {
+	if consent == nil || consent.Client == nil {
+		return nil, status.Errorf(codes.InvalidArgument, "consent request missing client")
+	}
+
 	tx, err := s.store.Tx(true)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "%v", err)
@@ -167,6 +171,13 @@ func (s *Service) hydraConsent(challenge string, consent *hydraapi.ConsentReques
 	err = s.store.ReadTx(storage.ResourceTokenRequestStateDataType, storage.DefaultRealm, storage.DefaultUser, stateID, storage.LatestRev, state, tx)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "read state failed: %v", err)
+	}
+
+	if state.Subject == "" || state.ClientId == "" || state.ClientName == "" ||
+		consent.Subject != state.Subject ||
+		consent.Client.ClientID != state.ClientId ||
+		consent.Client.Name != state.ClientName {
+		return nil, status.Errorf(codes.PermissionDenied, "consent request does not match login state")
 	}
 
 	state.ConsentChallenge = challenge
