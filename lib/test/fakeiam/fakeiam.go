@@ -219,9 +219,14 @@ func (f *Creds) GenerateAccessToken(ctx context.Context, req *iamcredscpb.Genera
 	glog.Infof("GenerateAccessTokenReq: %v", req)
 	state := <-f.State
 	defer func() { f.State <- state }()
-	d := timeutil.Duration(req.GetLifetime())
-	if d == 0 {
-		d = time.Hour
+	d := time.Hour
+	if lifetime := req.GetLifetime(); lifetime != nil {
+		// Like the IAM Credentials API, count whole seconds only and reject a
+		// lifetime below one second.
+		if lifetime.GetSeconds() <= 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "token lifetime must be at least one second")
+		}
+		d = time.Duration(lifetime.GetSeconds()) * time.Second
 	}
 	if d > time.Hour {
 		return nil, status.Errorf(codes.InvalidArgument, "token lifetime %v exceeds the max allowed lifetime of 1 hour", d)

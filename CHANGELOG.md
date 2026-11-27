@@ -4,6 +4,45 @@
 
 [Full Changelog](https://github.com/GoogleCloudPlatform/healthcare-federated-access-services/compare/v0.9.12...HEAD)
 
+**Migration**
+
+* BigQuery dataset access that DAM grants expires at the requested TTL. DAM
+  adds an IAM condition to each dataset access entry that it writes, as it
+  already does for Cloud Storage buckets and projects. Plan for the following
+  when you upgrade:
+  * Dataset access entries that an earlier DAM version wrote have no expiry.
+    DAM adds an expiry to such an entry only when the same user checks out the
+    same role on the dataset again. To end the access of all other users,
+    remove the entries without a condition for the per-user service accounts
+    of DAM. These accounts are in the project that the
+    `gcpServiceAccountProject` option names. Their names start with `i`,
+    followed by 29 hexadecimal characters. A user whose entry you remove gets
+    access again at the next checkout.
+  * To view or change dataset access entries that have a condition, tools must
+    request access policy version 3, for example with `accessPolicyVersion=3`
+    in the BigQuery API. BigQuery also documents limitations for principals
+    that have conditional access. For details, see
+    [Control access with IAM Conditions](https://cloud.google.com/bigquery/docs/conditions).
+  * The first checkout after the upgrade sets the expiry of an existing entry
+    to the TTL of that checkout. A service account key from an earlier, longer
+    checkout loses access to the dataset at that time.
+  * BigQuery can take up to five minutes to apply a change to dataset access.
+    This delay applies to each checkout that follows an expired grant, not
+    only to the first checkout of a user. Choose TTLs that allow for it.
+  * With `DISABLE_IAM_CONDITION_EXPIRY=true`, BigQuery dataset access has no
+    expiry, the same as Cloud Storage and project access.
+  * An earlier DAM version writes entries without an expiry. If you roll back,
+    repeat the removal step after you upgrade again.
+* Access tokens for Google Cloud resources expire at the requested TTL. Earlier
+  versions returned tokens that were valid for one hour when the requested TTL
+  was shorter. Check that your clients don't assume a token lifetime of one
+  hour.
+
+**Highlight Updates**
+
+* When DAM updates the access of a BigQuery dataset, it removes the entries of
+  its per-user service accounts that expired more than one hour earlier.
+
 ## [v0.9.12](https://github.com/GoogleCloudPlatform/healthcare-federated-access-services/tree/v0.9.12)
 
 [Full Changelog](https://github.com/GoogleCloudPlatform/healthcare-federated-access-services/compare/v0.9.11...v0.9.12)

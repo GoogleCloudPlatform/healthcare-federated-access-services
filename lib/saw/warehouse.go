@@ -337,7 +337,20 @@ func (wh *AccountWarehouse) GetAccessToken(ctx context.Context, id string, ttl t
 		return nil, fmt.Errorf("getting backing account: %v", err)
 	}
 
-	resp, err := wh.creds.GenerateAccessToken(ctx, &iamcredscpb.GenerateAccessTokenRequest{Name: AccountResourceName(inheritProject, email), Scope: params.Scopes})
+	req := &iamcredscpb.GenerateAccessTokenRequest{
+		Name:  AccountResourceName(inheritProject, email),
+		Scope: params.Scopes,
+	}
+	if ttl > 0 {
+		// The IAM Credentials API counts whole seconds and rejects a lifetime
+		// below one second.
+		lifetime := ttl
+		if lifetime < time.Second {
+			lifetime = time.Second
+		}
+		req.Lifetime = timeutil.DurationProto(lifetime)
+	}
+	resp, err := wh.creds.GenerateAccessToken(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("generating access token: %v", err)
 	}
@@ -473,7 +486,7 @@ func (wh *AccountWarehouse) configureRoles(ctx context.Context, email string, pa
 		for dataset, roles := range drMap {
 			state := &backoffState{}
 			f := func() error {
-				return applyBQDSChange(ctx, wh.bqds, email, project, dataset, roles, state)
+				return applyBQDSChange(ctx, wh.bqds, email, project, dataset, roles, ttl, state)
 			}
 			if err := backoff.Retry(f, retry.ExponentialBackoff()); err != nil {
 				return err

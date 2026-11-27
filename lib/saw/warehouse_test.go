@@ -146,8 +146,8 @@ func TestSAW_GetTokenMetadata(t *testing.T) {
 	exp := timeutil.Time(state.Tokens[0].ExpireTime)
 	want := &cpb.TokenMetadata{
 		Name:     "fake-key-id-0",
-		IssuedAt: timeutil.RFC3339(timeutil.TimestampProto(exp.Add(-1 * time.Hour))),
-		Expires:  timeutil.RFC3339(timeutil.TimestampProto(exp.Add(23 * time.Hour))),
+		IssuedAt: timeutil.RFC3339(timeutil.TimestampProto(exp.Add(-1 * time.Minute))),
+		Expires:  timeutil.RFC3339(timeutil.TimestampProto(exp.Add(24*time.Hour - time.Minute))),
 	}
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 		t.Errorf("saw.GetTokenMetadata() returned diff (-want +got):\n%s", diff)
@@ -188,8 +188,8 @@ func TestSAW_ListTokenMetadata(t *testing.T) {
 	exp := timeutil.Time(state.Tokens[0].ExpireTime)
 	want := []*cpb.TokenMetadata{{
 		Name:     "fake-key-id-0",
-		IssuedAt: timeutil.RFC3339(timeutil.TimestampProto(exp.Add(-1 * time.Hour))),
-		Expires:  timeutil.RFC3339(timeutil.TimestampProto(exp.Add(23 * time.Hour))),
+		IssuedAt: timeutil.RFC3339(timeutil.TimestampProto(exp.Add(-1 * time.Minute))),
+		Expires:  timeutil.RFC3339(timeutil.TimestampProto(exp.Add(24*time.Hour - time.Minute))),
 	}}
 	if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 		t.Errorf("saw.GetTokenMetadata() returned diff (-want +got):\n%s", diff)
@@ -276,6 +276,10 @@ func TestSAW_GetServiceAccounts(t *testing.T) {
 func TestSAW_GetAccountKeyWithRoles_BQ(t *testing.T) {
 	ctx := context.Background()
 
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	timeNow = func() time.Time { return now }
+	t.Cleanup(func() { timeNow = time.Now })
+
 	fix, cleanup := newFix(t)
 	defer cleanup()
 
@@ -315,6 +319,10 @@ func TestSAW_GetAccountKeyWithRoles_BQ(t *testing.T) {
 	wantBq := []*bigquery.DatasetAccess{{
 		Role:        "roles/bigquery.dataViewer",
 		UserByEmail: "ie652a310ecf7b4ec1771e62d53609@fake-account-project.iam.gserviceaccount.com",
+		Condition: &bigquery.Expr{
+			Title:      "Expiry",
+			Expression: toExpiryConditionExpr(now.Add(time.Minute)),
+		},
 	}}
 	if diff := cmp.Diff(wantBq, gotBq); diff != "" {
 		t.Errorf("saw.GetAccountKeyWithRoles() returned diff (-wantBq +gotBq):\n%s", diff)
@@ -491,6 +499,7 @@ func (f *fakeBQ) Set(ctx context.Context, project string, dataset string, ds *bi
 		a := &bigquery.DatasetAccess{
 			Role:        bqd.Role,
 			UserByEmail: bqd.UserByEmail,
+			Condition:   bqd.Condition,
 		}
 		f.bqState.Access = append(f.bqState.Access, a)
 	}
@@ -523,4 +532,181 @@ func (f *fakeCRM) Set(ctx context.Context, project string, policy *cloudresource
 		f.crmState.Bindings = append(f.crmState.Bindings, b)
 	}
 	return f.setResponseErr
+}
+
+// statefulBQ keeps the access lists of datasets in memory. Like BigQuery, it
+// returns the three basic dataset roles under their legacy names.
+type statefulBQ struct {
+	datasets map[string]*bigquery.Dataset
+}
+
+func (s *statefulBQ) Get(ctx context.Context, project, dataset string) (*bigquery.Dataset, error) {
+	ds, ok := s.datasets[project+"/"+dataset]
+	if !ok {
+		return &bigquery.Dataset{}, nil
+	}
+	return &bigquery.Dataset{Access: cloneBQAccess(ds.Access), Etag: ds.Etag}, nil
+}
+
+func (s *statefulBQ) Set(ctx context.Context, project, dataset string, ds *bigquery.Dataset) error {
+	access := cloneBQAccess(ds.Access)
+	for _, a := range access {
+		switch a.Role {
+		case "roles/bigquery.dataOwner":
+			a.Role = "OWNER"
+		case "roles/bigquery.dataEditor":
+			a.Role = "WRITER"
+		case "roles/bigquery.dataViewer":
+			a.Role = "READER"
+		}
+	}
+	s.datasets[project+"/"+dataset] = &bigquery.Dataset{Access: access, Etag: ds.Etag + "-next"}
+	return nil
+}
+
+// access returns the stored access list of a dataset.
+func (s *statefulBQ) access(project, dataset string) []*bigquery.DatasetAccess {
+	ds, ok := s.datasets[project+"/"+dataset]
+	if !ok {
+		return nil
+	}
+	return ds.Access
+}
+
+func cloneBQAccess(access []*bigquery.DatasetAccess) []*bigquery.DatasetAccess {
+	clone := make([]*bigquery.DatasetAccess, len(access))
+	for i, a := range access {
+		entry := *a
+		clone[i] = &entry
+	}
+	return clone
+}
+
+// TestSAW_BQDatasetACL_ExpiresWithTTL checks through MintTokenWithTTL that a
+// BigQuery dataset grant and its access token end at the requested TTL, that a
+// later checkout by the same user renews the grant in place, and that a
+// checkout by another user removes a grant that expired long ago.
+func TestSAW_BQDatasetACL_ExpiresWithTTL(t *testing.T) {
+	ctx := context.Background()
+
+	fix, cleanup := newFix(t)
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup() failed: %v", err)
+		}
+	})
+
+	fakeNow := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	timeNow = func() time.Time { return fakeNow }
+	t.Cleanup(func() { timeNow = time.Now })
+
+	bqStore := &statefulBQ{datasets: make(map[string]*bigquery.Dataset)}
+	wh := New(fakestore.New(), fix.iam, fix.creds, fix.crm, fix.gcs, bqStore, nil)
+
+	const (
+		alice   = "alice|ic.example.org"
+		bob     = "bob|ic.example.org"
+		ttl     = 5 * time.Minute
+		maxTTL  = 7 * 24 * time.Hour
+		numKeys = 8
+	)
+	params := &clouds.ResourceTokenCreationParams{
+		AccountProject: "fake-account-project",
+		Items: []map[string]string{{
+			"project":     "data-proj",
+			"dataset":     "sensitive_dataset",
+			"job-project": "job-proj",
+		}},
+		Roles:          []string{"roles/bigquery.dataViewer"},
+		Scopes:         []string{"https://www.googleapis.com/auth/cloud-platform"},
+		BillingProject: "fake-account-project",
+	}
+
+	// Alice checks out the dataset for five minutes.
+	before := time.Now()
+	resAlice, err := wh.MintTokenWithTTL(ctx, alice, ttl, maxTTL, numKeys, params)
+	if err != nil {
+		t.Fatalf("MintTokenWithTTL(%q, %v) failed: %v", alice, ttl, err)
+	}
+	want := []*bigquery.DatasetAccess{
+		{Role: "READER", UserByEmail: resAlice.Account, Condition: bqExpiry(fakeNow.Add(ttl))},
+	}
+	if diff := cmp.Diff(want, bqStore.access("data-proj", "sensitive_dataset")); diff != "" {
+		t.Errorf("MintTokenWithTTL(%q, %v) dataset access diff (-want +got):\n%s", alice, ttl, diff)
+	}
+	credsState := <-fix.credsSrv.State
+	lifetime := timeutil.Time(credsState.Tokens[0].ExpireTime).Sub(before)
+	fix.credsSrv.State <- credsState
+	if lifetime < ttl-10*time.Second || lifetime > ttl+10*time.Second {
+		t.Errorf("MintTokenWithTTL(%q, %v) access token lifetime = %v, want %v", alice, ttl, lifetime, ttl)
+	}
+
+	// Two hours later the grant has expired. Alice checks out the dataset again,
+	// which renews the same entry although BigQuery returned its role as READER.
+	fakeNow = fakeNow.Add(2 * time.Hour)
+	if _, err := wh.MintTokenWithTTL(ctx, alice, ttl, maxTTL, numKeys, params); err != nil {
+		t.Fatalf("MintTokenWithTTL(%q, %v) failed: %v", alice, ttl, err)
+	}
+	want = []*bigquery.DatasetAccess{
+		{Role: "READER", UserByEmail: resAlice.Account, Condition: bqExpiry(fakeNow.Add(ttl))},
+	}
+	if diff := cmp.Diff(want, bqStore.access("data-proj", "sensitive_dataset")); diff != "" {
+		t.Errorf("MintTokenWithTTL(%q, %v) dataset access after renewal diff (-want +got):\n%s", alice, ttl, diff)
+	}
+
+	// Two more hours later Bob checks out the dataset. The grant of Alice ran
+	// out more than bqExpiredGrantRetention ago, so the update removes it.
+	fakeNow = fakeNow.Add(2 * time.Hour)
+	resBob, err := wh.MintTokenWithTTL(ctx, bob, ttl, maxTTL, numKeys, params)
+	if err != nil {
+		t.Fatalf("MintTokenWithTTL(%q, %v) failed: %v", bob, ttl, err)
+	}
+	want = []*bigquery.DatasetAccess{
+		{Role: "READER", UserByEmail: resBob.Account, Condition: bqExpiry(fakeNow.Add(ttl))},
+	}
+	if diff := cmp.Diff(want, bqStore.access("data-proj", "sensitive_dataset")); diff != "" {
+		t.Errorf("MintTokenWithTTL(%q, %v) dataset access diff (-want +got):\n%s", bob, ttl, diff)
+	}
+}
+
+func TestSAW_GetAccessToken_Lifetime(t *testing.T) {
+	tests := []struct {
+		name string
+		ttl  time.Duration
+		want time.Duration
+	}{
+		{name: "minutes", ttl: 5 * time.Minute, want: 5 * time.Minute},
+		{name: "one_hour", ttl: time.Hour, want: time.Hour},
+		// IAM rejects a lifetime below one second.
+		{name: "below_one_second", ttl: 500 * time.Millisecond, want: time.Second},
+		// Without a TTL, IAM uses its default lifetime of one hour.
+		{name: "no_ttl", ttl: 0, want: time.Hour},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fix, cleanup := newFix(t)
+			t.Cleanup(func() {
+				if err := cleanup(); err != nil {
+					t.Errorf("cleanup() failed: %v", err)
+				}
+			})
+			wh := New(fakestore.New(), fix.iam, fix.creds, fix.crm, fix.gcs, fix.bqds, nil)
+			params := &clouds.ResourceTokenCreationParams{
+				AccountProject: "fake-account-project",
+				Scopes:         []string{"fake-scope"},
+			}
+
+			before := time.Now()
+			if _, err := wh.GetAccessToken(context.Background(), "fake-id", tc.ttl, params); err != nil {
+				t.Fatalf("GetAccessToken(%v) failed: %v", tc.ttl, err)
+			}
+			state := <-fix.credsSrv.State
+			got := timeutil.Time(state.Tokens[0].ExpireTime).Sub(before)
+			fix.credsSrv.State <- state
+			if got < tc.want-time.Second || got > tc.want+10*time.Second {
+				t.Errorf("GetAccessToken(%v) token lifetime = %v, want %v", tc.ttl, got, tc.want)
+			}
+		})
+	}
 }
