@@ -37,6 +37,10 @@
   versions returned tokens that were valid for one hour when the requested TTL
   was shorter. Check that your clients don't assume a token lifetime of one
   hour.
+* DAM remembered consent preferences are scoped per OAuth client
+  (`(realm, subject, clientID)`) instead of shared across all clients for a
+  user. Users who previously remembered consent are prompted once per client
+  after upgrading; expired legacy subject-keyed records are removed on read.
 
 **Highlight Updates**
 
