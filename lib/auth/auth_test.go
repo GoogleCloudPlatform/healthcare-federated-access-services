@@ -1618,7 +1618,7 @@ func Test_useCache(t *testing.T) {
 			name: "token found in cache",
 			setCache: func() {
 				cache.FlushAll()
-				key := AccessTokenCacheKey(issuerURL, tok)
+				key := AccessTokenCacheKeyForPolicy(issuerURL, test.TestClientID, tok, true, true)
 				cache.Set(key, claim)
 			},
 		},
@@ -1626,7 +1626,7 @@ func Test_useCache(t *testing.T) {
 			name: "token expired in cache",
 			setCache: func() {
 				cache.FlushAll()
-				key := AccessTokenCacheKey(issuerURL, tok)
+				key := AccessTokenCacheKeyForPolicy(issuerURL, test.TestClientID, tok, true, true)
 				cache.Set(key, claim)
 				cache.SetTTL(key, 1*time.Second)
 				cache.FastForward(1 * time.Minute)
@@ -1636,7 +1636,7 @@ func Test_useCache(t *testing.T) {
 			name: "no token expiry in cache",
 			setCache: func() {
 				cache.FlushAll()
-				key := AccessTokenCacheKey(issuerURL, tok)
+				key := AccessTokenCacheKeyForPolicy(issuerURL, test.TestClientID, tok, true, true)
 				b, err := json.Marshal(&ga4gh.Identity{
 					Issuer:    issuerURL,
 					Subject:   "non-admin",
@@ -1671,7 +1671,7 @@ func Test_useCache(t *testing.T) {
 				t.Errorf("status = %d, wants %d", resp.StatusCode, http.StatusOK)
 			}
 
-			key := AccessTokenCacheKey(issuerURL, tok)
+			key := AccessTokenCacheKeyForPolicy(issuerURL, test.TestClientID, tok, true, true)
 			// not found will also return err
 			_, err := cache.Get(key)
 			if err != nil {
@@ -1713,7 +1713,7 @@ func Test_useCache_Error_RequiresAdmin(t *testing.T) {
 		t.Errorf("unexpected status code: %d wants %d", resp.StatusCode, http.StatusUnauthorized)
 	}
 
-	key := AccessTokenCacheKey(issuerURL, tok)
+	key := AccessTokenCacheKeyForPolicy(issuerURL, test.TestClientID, tok, true, true)
 	// not found will also return err
 	_, err := cache.Get(key)
 	if err != nil {
@@ -1724,6 +1724,222 @@ func Test_useCache_Error_RequiresAdmin(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("unexpected status code: %d wants %d", resp.StatusCode, http.StatusUnauthorized)
 	}
+}
+
+func newMockOpaqueOIDCServer(t *testing.T, identities map[string]*ga4gh.Identity) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"issuer":            srv.URL,
+				"userinfo_endpoint": srv.URL + "/userinfo",
+			})
+		case "/userinfo":
+			parts := strings.SplitN(r.Header.Get("Authorization"), " ", 2)
+			if len(parts) != 2 {
+				http.Error(w, "missing token", http.StatusUnauthorized)
+				return
+			}
+			id, ok := identities[parts[1]]
+			if !ok {
+				http.Error(w, "unknown token", http.StatusUnauthorized)
+				return
+			}
+			copyID := *id
+			if len(copyID.Issuer) == 0 {
+				copyID.Issuer = srv.URL
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&copyID)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func Test_useCache_AudienceAndPolicyIsolation(t *testing.T) {
+	now := time.Now().Unix()
+	tokAudA := "opaque:token-aud-a"
+	tokAzpA := "opaque:token-azp-a"
+
+	oidcSrv := newMockOpaqueOIDCServer(t, map[string]*ga4gh.Identity{
+		tokAudA: {
+			Subject:   "user-1",
+			Scope:     "openid patient/*.read",
+			IssuedAt:  now - 10,
+			Expiry:    now + 3600,
+			Audiences: ga4gh.NewAudience("audience-a"),
+		},
+		tokAzpA: {
+			Subject:         "user-2",
+			Scope:           "openid patient/*.read",
+			IssuedAt:        now - 10,
+			Expiry:          now + 3600,
+			Audiences:       ga4gh.NewAudience("other-aud"),
+			AuthorizedParty: "audience-a",
+		},
+	})
+
+	redis, getCache := fakecache.New(t)
+	t.Cleanup(redis.Close)
+
+	send := func(h http.Handler, tok string) *http.Response {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r = r.WithContext(context.WithValue(r.Context(), oauth2.HTTPClient, oidcSrv.Client()))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Result()
+	}
+
+	newRouter := func(c *Checker, req Require) http.Handler {
+		stub := &handlerFuncStub{}
+		r := mux.NewRouter()
+		r.HandleFunc("/", MustWithAuth(stub.handle, c, req))
+		return r
+	}
+
+	t.Run("cross-audience shared redis isolation", func(t *testing.T) {
+		redis.FlushAll()
+		logsA, closeA := fakesdl.New()
+		t.Cleanup(closeA)
+		logsB, closeB := fakesdl.New()
+		t.Cleanup(closeB)
+
+		checkerA := NewChecker(logsA.Client, oidcSrv.URL, nil, nil, nil, true, getCache)
+		checkerB := NewChecker(logsB.Client, oidcSrv.URL, nil, nil, nil, true, getCache)
+		hA := newRouter(checkerA, Require{Role: User, SelfClientID: "audience-a"})
+		hB := newRouter(checkerB, Require{Role: User, SelfClientID: "audience-b"})
+
+		// Cold cache: audience-b rejects audience-a token.
+		if resp := send(hB, tokAudA); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("cold audience-b status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+		}
+
+		// Prime shared Redis cache via audience-a.
+		if resp := send(hA, tokAudA); resp.StatusCode != http.StatusOK {
+			t.Fatalf("audience-a status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+		keyA := AccessTokenCacheKeyForPolicy(oidcSrv.URL, "audience-a", tokAudA, false, false)
+		if _, err := redis.Get(keyA); err != nil {
+			t.Fatalf("expected scoped cache entry for audience-a: %v", err)
+		}
+
+		// Warm cache: audience-b must still reject the audience-a token.
+		if resp := send(hB, tokAudA); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("warm audience-b status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+		}
+		ets := errTypesFromLogs(logsB)
+		if len(ets) != 2 || ets[0] != verifierErrInvalidAudience || ets[1] != verifierErrInvalidAudience {
+			t.Errorf("audience-b error types = %v, want [%s %s]", ets, verifierErrInvalidAudience, verifierErrInvalidAudience)
+		}
+	})
+
+	t.Run("policy-flag isolation for AllowAzp", func(t *testing.T) {
+		redis.FlushAll()
+		logsAllow, closeAllow := fakesdl.New()
+		t.Cleanup(closeAllow)
+		logsDeny, closeDeny := fakesdl.New()
+		t.Cleanup(closeDeny)
+
+		checkerAllow := NewChecker(logsAllow.Client, oidcSrv.URL, nil, nil, nil, true, getCache)
+		checkerDeny := NewChecker(logsDeny.Client, oidcSrv.URL, nil, nil, nil, true, getCache)
+		hAllow := newRouter(checkerAllow, Require{Role: User, SelfClientID: "audience-a", AllowAzp: true})
+		hDeny := newRouter(checkerDeny, Require{Role: User, SelfClientID: "audience-a", AllowAzp: false})
+
+		// Prime cache under AllowAzp=true.
+		if resp := send(hAllow, tokAzpA); resp.StatusCode != http.StatusOK {
+			t.Fatalf("AllowAzp=true status = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+
+		// Handler with AllowAzp=false on the same clientID and shared Redis must reject.
+		if resp := send(hDeny, tokAzpA); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("AllowAzp=false status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+		}
+		ets := errTypesFromLogs(logsDeny)
+		if len(ets) != 1 || ets[0] != verifierErrInvalidAudience {
+			t.Errorf("AllowAzp=false error types = %v, want [%s]", ets, verifierErrInvalidAudience)
+		}
+	})
+
+	t.Run("poisoned cache entry rejected by post-cache claim validation", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			id         *ga4gh.Identity
+			wantReason errType
+		}{
+			{
+				name: "mismatched audience in cache",
+				id: &ga4gh.Identity{
+					Issuer:    oidcSrv.URL,
+					Subject:   "user-1",
+					Audiences: ga4gh.NewAudience("audience-a"),
+					Expiry:    now + 3600,
+				},
+				wantReason: verifierErrInvalidAudience,
+			},
+			{
+				name: "mismatched issuer in cache",
+				id: &ga4gh.Identity{
+					Issuer:    "https://wrong-issuer.example.com",
+					Subject:   "user-1",
+					Audiences: ga4gh.NewAudience("audience-b"),
+					Expiry:    now + 3600,
+				},
+				wantReason: verifierErrIssuerNotMatch,
+			},
+			{
+				name: "missing subject in cache",
+				id: &ga4gh.Identity{
+					Issuer:    oidcSrv.URL,
+					Audiences: ga4gh.NewAudience("audience-b"),
+					Expiry:    now + 3600,
+				},
+				wantReason: verifierErrSubMissing,
+			},
+			{
+				name: "expired token in cache",
+				id: &ga4gh.Identity{
+					Issuer:    oidcSrv.URL,
+					Subject:   "user-1",
+					Audiences: ga4gh.NewAudience("audience-b"),
+					Expiry:    now - 60,
+				},
+				wantReason: verifierErrExpired,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				redis.FlushAll()
+				logs, closeLogs := fakesdl.New()
+				t.Cleanup(closeLogs)
+
+				checker := NewChecker(logs.Client, oidcSrv.URL, nil, nil, nil, true, getCache)
+				h := newRouter(checker, Require{Role: User, SelfClientID: "audience-b"})
+
+				raw, err := json.Marshal(tc.id)
+				if err != nil {
+					t.Fatalf("json.Marshal() failed: %v", err)
+				}
+				poisonKey := AccessTokenCacheKeyForPolicy(oidcSrv.URL, "audience-b", tokAudA, false, false)
+				redis.Set(poisonKey, string(raw))
+
+				if resp := send(h, tokAudA); resp.StatusCode != http.StatusUnauthorized {
+					t.Fatalf("poisoned cache status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+				}
+				ets := errTypesFromLogs(logs)
+				if len(ets) != 1 || ets[0] != tc.wantReason {
+					t.Errorf("error types = %v, want [%s]", ets, tc.wantReason)
+				}
+			})
+		}
+	})
 }
 
 func Test_normalize(t *testing.T) {
@@ -1745,6 +1961,82 @@ func Test_normalize(t *testing.T) {
 		got := normalize(tc.input)
 		if got != tc.want {
 			t.Errorf("normalize(%s) = %s wants %s", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestAccessTokenCacheKeyForPolicy(t *testing.T) {
+	base := AccessTokenCacheKeyForPolicy("https://issuer.example.com", "aud-a", "opaque:tok", false, false)
+	if !strings.HasPrefix(base, "accesstoken_v2_") {
+		t.Errorf("AccessTokenCacheKeyForPolicy() = %q, want prefix %q", base, "accesstoken_v2_")
+	}
+	if legacy := AccessTokenCacheKey("https://issuer.example.com", "opaque:tok"); base == legacy {
+		t.Errorf("AccessTokenCacheKeyForPolicy() unexpectedly equals legacy key %q", legacy)
+	}
+
+	// Trailing slash normalization on issuer must map to the same key.
+	withSlash := AccessTokenCacheKeyForPolicy("https://issuer.example.com/", "aud-a", "opaque:tok", false, false)
+	if base != withSlash {
+		t.Errorf("issuer normalization mismatch: %q != %q", base, withSlash)
+	}
+
+	// Changing any single input parameter must produce a distinct key.
+	variants := []struct {
+		name string
+		key  string
+	}{
+		{
+			name: "different issuer",
+			key:  AccessTokenCacheKeyForPolicy("https://other.example.com", "aud-a", "opaque:tok", false, false),
+		},
+		{
+			name: "different clientID",
+			key:  AccessTokenCacheKeyForPolicy("https://issuer.example.com", "aud-b", "opaque:tok", false, false),
+		},
+		{
+			name: "different token",
+			key:  AccessTokenCacheKeyForPolicy("https://issuer.example.com", "aud-a", "opaque:tok2", false, false),
+		},
+		{
+			name: "allowIssuerInAudAndAzp toggled",
+			key:  AccessTokenCacheKeyForPolicy("https://issuer.example.com", "aud-a", "opaque:tok", true, false),
+		},
+		{
+			name: "allowAzp toggled",
+			key:  AccessTokenCacheKeyForPolicy("https://issuer.example.com", "aud-a", "opaque:tok", false, true),
+		},
+	}
+	for _, tc := range variants {
+		if tc.key == base {
+			t.Errorf("%s produced colliding key %q", tc.name, tc.key)
+		}
+	}
+
+	// Delimiter collision resistance: shifting boundary characters across fields must not collide.
+	collisions := []struct {
+		name string
+		k1   string
+		k2   string
+	}{
+		{
+			name: "underscore boundary between issuer and clientID",
+			k1:   AccessTokenCacheKeyForPolicy("https://iss", "a_b", "tok", false, false),
+			k2:   AccessTokenCacheKeyForPolicy("https://iss_a", "b", "tok", false, false),
+		},
+		{
+			name: "pipe and colon characters in clientID and token",
+			k1:   AccessTokenCacheKeyForPolicy("https://iss", "a|0|0|1:b", "tok", false, false),
+			k2:   AccessTokenCacheKeyForPolicy("https://iss", "a", "b|tok", false, false),
+		},
+		{
+			name: "length-prefix spoofing in clientID",
+			k1:   AccessTokenCacheKeyForPolicy("https://iss", "aud", "1:tok", true, false),
+			k2:   AccessTokenCacheKeyForPolicy("https://iss", "aud:1", "tok", true, false),
+		},
+	}
+	for _, tc := range collisions {
+		if tc.k1 == tc.k2 {
+			t.Errorf("%s collided with key %q", tc.name, tc.k1)
 		}
 	}
 }

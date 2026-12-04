@@ -17,8 +17,12 @@ package verifier
 import (
 	"fmt"
 	"strings"
+	"time"
 
+	"google.golang.org/grpc/codes" /* copybara-comment */
+	"google.golang.org/grpc/status" /* copybara-comment */
 	"bitbucket.org/creachadair/stringset" /* copybara-comment */
+	"github.com/GoogleCloudPlatform/healthcare-federated-access-services/lib/errutil" /* copybara-comment: errutil */
 	"github.com/GoogleCloudPlatform/healthcare-federated-access-services/lib/ga4gh" /* copybara-comment: ga4gh */
 )
 
@@ -118,4 +122,39 @@ func (s *accessTokenAudienceVerifier) Verify(claims *ga4gh.StdClaims, opts ...Op
 	}
 
 	return fmt.Errorf("token does not have a required audience or a required azp")
+}
+
+// VerifyAccessTokenClaims validates standard claims on a decoded access token identity
+// (such as one retrieved from cache) against expectedIssuer and audience/azp policy options.
+func VerifyAccessTokenClaims(id *ga4gh.Identity, expectedIssuer string, opt Option) error {
+	if id == nil || len(id.Subject) == 0 {
+		return errutil.WithErrorReason(errSubMissing, status.Errorf(codes.Unauthenticated, "subject claim is missing"))
+	}
+
+	if len(id.Issuer) > 0 && normalizeIssuer(id.Issuer) != normalizeIssuer(expectedIssuer) {
+		return errutil.WithErrorReason(errIssuerNotMatch, status.Errorf(codes.Unauthenticated, "Issuer in tok does not match issuer in tokenVerifier"))
+	}
+
+	aud := &accessTokenAudienceVerifier{}
+	if err := aud.Verify(&ga4gh.StdClaims{
+		Audience:        id.Audiences,
+		AuthorizedParty: id.AuthorizedParty,
+	}, opt); err != nil {
+		return errutil.WithErrorReason(errInvalidAudience, status.Errorf(codes.Unauthenticated, "invalid aud claim: %v", err))
+	}
+
+	now := time.Now().Unix()
+	if now > id.Expiry {
+		return errutil.WithErrorReason(errExpired, status.Errorf(codes.Unauthenticated, "tok expired"))
+	}
+
+	if id.NotBefore > 0 && now < id.NotBefore {
+		return errutil.WithErrorReason(errFutureToken, status.Errorf(codes.Unauthenticated, "future tok: tok is not valid yet"))
+	}
+
+	if id.IssuedAt > 0 && now < id.IssuedAt {
+		return errutil.WithErrorReason(errFutureToken, status.Errorf(codes.Unauthenticated, "future tok: tok used before issued"))
+	}
+
+	return nil
 }

@@ -432,26 +432,34 @@ func verifyToken(ctx context.Context, v verifier.AccessTokenVerifier, cache cach
 		issuerInAudAndAzp = ""
 	}
 
+	opt := verifier.AccessTokenOption(clientID, issuerInAudAndAzp, allowAzp)
 	id := &ga4gh.Identity{}
+	var key string
 
 	if opaqueToken && cache != nil {
-		key := AccessTokenCacheKey(iss, tok)
+		key = AccessTokenCacheKeyForPolicy(iss, clientID, tok, allowIssuerInAudAndAzp, allowAzp)
 		bytes, err := cache.Get(key)
 		if err == nil {
 			err := json.Unmarshal(bytes, id)
 			if err != nil {
 				return nil, errutil.WithErrorReason(errCacheDecodeFailed, status.Errorf(codes.Internal, "decode json failed: %v", err))
 			}
+			if err := verifier.VerifyAccessTokenClaims(id, iss, opt); err != nil {
+				reason := errutil.ErrorReason(err)
+				if len(reason) == 0 {
+					reason = errIDVerifyFailed
+				}
+				return nil, errutil.WithErrorReason(reason, status.Errorf(codes.Unauthenticated, "token verify failed: %v", err))
+			}
 			return id, nil
 		}
 	}
 
 	// cache not enabled or not available or token not found in cache, fallback to verify token via /userinfo or other introspect endpoints.
-	err := v.Verify(ctx, tok, id, verifier.AccessTokenOption(clientID, issuerInAudAndAzp, allowAzp))
+	err := v.Verify(ctx, tok, id, opt)
 	if err == nil {
 		if opaqueToken && cache != nil {
 			now := time.Now().Unix()
-			key := AccessTokenCacheKey(iss, tok)
 			var exp int64
 			if id.Expiry == 0 || id.Expiry > now+cacheMaxExpiry {
 				exp = cacheMaxExpiry
@@ -480,12 +488,39 @@ func verifyToken(ctx context.Context, v verifier.AccessTokenVerifier, cache cach
 	return nil, errutil.WithErrorReason(reason, status.Errorf(codes.Unauthenticated, "token verify failed: %v", err))
 }
 
-// AccessTokenCacheKey creates the caching key of access token.
+// AccessTokenCacheKey creates the legacy unscoped caching key of an access token.
+// Retained for backward compatibility; prefer AccessTokenCacheKeyForPolicy to partition cache entries by verification policy.
 func AccessTokenCacheKey(issuer, token string) string {
 	b := sha256.Sum256([]byte(token))
 	// use StdEncoding instead of URLEncoding. Because StdEncoding uses [0-9a-zA-Z+/] charset.
 	s := base64.StdEncoding.EncodeToString(b[:])
 	return fmt.Sprintf("accesstoken_%s_%s", issuer, s)
+}
+
+// AccessTokenCacheKeyForPolicy creates a policy-scoped caching key for an opaque access token.
+// It hashes a length-prefixed serialization of the normalized issuer, clientID, audience/azp policy flags,
+// and token to prevent cross-audience and cross-policy cache collisions.
+func AccessTokenCacheKeyForPolicy(issuer, clientID, token string, allowIssuerInAudAndAzp, allowAzp bool) string {
+	h := sha256.New()
+	writeField := func(v string) {
+		fmt.Fprintf(h, "%d:%s|", len(v), v)
+	}
+	writeField(normalize(issuer))
+	writeField(clientID)
+	if allowIssuerInAudAndAzp {
+		h.Write([]byte("1|"))
+	} else {
+		h.Write([]byte("0|"))
+	}
+	if allowAzp {
+		h.Write([]byte("1|"))
+	} else {
+		h.Write([]byte("0|"))
+	}
+	writeField(token)
+	// use StdEncoding instead of URLEncoding. Because StdEncoding uses [0-9a-zA-Z+/] charset.
+	s := base64.StdEncoding.EncodeToString(h.Sum(nil))
+	return "accesstoken_v2_" + s
 }
 
 // normalize ensure the issuer string and tailling slash.

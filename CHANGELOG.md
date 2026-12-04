@@ -44,6 +44,10 @@
 
 **Highlight Updates**
 
+* Opaque access token cache keys now scope entries by normalized issuer, client
+  ID/audience, and audience/authorized-party verification flags, and decoded
+  token claims (subject, issuer, audience/authorized party, and timestamps) are
+  re-verified on cache hits.
 * When DAM updates the access of a BigQuery dataset, it removes the entries of
   its per-user service accounts that expired more than one hour earlier.
 
